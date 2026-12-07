@@ -5,12 +5,12 @@ from datetime import UTC, datetime, timedelta
 
 import click
 import funcy_pipe as fp
-from github import Github
+from github import Github, GithubException
 from github.Notification import Notification
 
 import github_overlord.patch  # noqa: F401
 
-from .utils import log, skip_github_error
+from .utils import _extract_repo_name, log, skip_github_error
 
 
 def is_pull_request(notification: Notification) -> bool:
@@ -146,6 +146,28 @@ def is_notification_older_than(
     return updated_at < cutoff
 
 
+def _mark_notification_done(notification: Notification) -> Notification | None:
+    """Mark one notification done, skipping GitHub API errors.
+
+    Returns the notification when it was marked so category counts ignore failures.
+    """
+    try:
+        Notification.mark_as_done(notification)
+    except GithubException as error:
+        # get_notifications() already filled id and url, and mark_as_done reads
+        # url before the failing request, so these attributes do not fetch.
+        log.error(
+            "failed to mark notification as done",
+            status=error.status,
+            error=str(error),
+            repo=_extract_repo_name(notification),
+            id=notification.id,
+            url=notification.url,
+        )
+        return None
+    return notification
+
+
 def clean_notifications(
     token: str | None,
     dry_run: bool = False,
@@ -170,12 +192,16 @@ def clean_notifications(
     if dry_run:
         log.info("running notifications cleanup in dry-run mode")
 
-    mark_done = (lambda _n: None) if dry_run else Notification.mark_as_done
+    # Failed marks return None. lkeep drops them so the logged count is the
+    # number of threads actually marked. Dry-run returns every match.
+    mark_done = (
+        (lambda notification: notification) if dry_run else _mark_notification_done
+    )
 
     # Case: Notifications older than 2 months (60 days)
     # Stale notifications with no recent activity are cleaned up.
     old_notifications = (
-        notifications_list | fp.filter(is_older_than_two_months) | fp.lmap(mark_done)
+        notifications_list | fp.filter(is_older_than_two_months) | fp.lkeep(mark_done)
     )
 
     log.info("marked old notifications (>2mo) as done", count=len(old_notifications))
@@ -200,7 +226,7 @@ def clean_notifications(
         | fp.filter(is_release_on_controlled_repo)
         # TODO I think there is a way to convert the instance method to a standard method so it could be mapped
         #      patchy had some code for this
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info("marked releases as done", count=len(released_on_controlled_repos))
@@ -231,7 +257,7 @@ def clean_notifications(
         notifications_list
         | fp.filter(is_pull_request)
         | fp.filter(is_bot_authored_pull_request)
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info("marked bot-authored PRs as done", count=len(bot_authored_pull_requests))
@@ -240,7 +266,7 @@ def clean_notifications(
         notifications_list
         | fp.filter(is_pull_request)
         | fp.filter(is_release_please_pull_request)
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -256,7 +282,7 @@ def clean_notifications(
         | fp.where_attr(reason="author")  # type: ignore
         | fp.filter(is_pull_request)
         | fp.filter(fp.complement(is_pull_request_open))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info("marked owned closed PRs as done", count=len(owned_closed_pull_requests))
@@ -266,7 +292,7 @@ def clean_notifications(
     self_authored_inactive_prs = (
         notifications_list
         | fp.filter(lambda n: is_self_authored_pr_without_activity(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -280,7 +306,7 @@ def clean_notifications(
         notifications_list
         | fp.filter(is_pull_request)
         | fp.filter(lambda n: is_pull_request_merged_by_user(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -300,7 +326,7 @@ def clean_notifications(
         | fp.filter(is_pull_request)
         | fp.filter(is_pull_request_unmerged)
         | fp.filter(lambda n: is_pull_request_closed_by_user(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -316,7 +342,7 @@ def clean_notifications(
         | fp.filter(is_pull_request)
         | fp.filter(lambda n: not is_pull_request_merged_by_user(n, login))
         | fp.filter(lambda n: is_pull_request_approved_by_user_and_merged(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(

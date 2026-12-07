@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -5,6 +6,7 @@ from github.GithubException import GithubException
 from github.Notification import Notification
 
 from github_overlord.notifications import (
+    _mark_notification_done,
     clean_notifications,
     is_notification_older_than,
     is_pull_request,
@@ -724,3 +726,220 @@ def test_pr_predicates_handle_github_exception() -> None:
     assert is_pull_request_merged_by_user(notification, "myuser") is False
     assert is_pull_request_approved_by_user_and_merged(notification, "myuser") is False
     assert is_pull_request_closed_by_user(notification, "myuser") is False
+
+
+_CLASSIC_PAT_MESSAGE = (
+    "`railwayapp` forbids access via a personal access token (classic). "
+    "Please use a GitHub App, OAuth App, or a personal access token "
+    "with fine-grained permissions."
+)
+
+
+def _classic_pat_forbidden() -> GithubException:
+    return GithubException(
+        403,
+        {
+            "message": _CLASSIC_PAT_MESSAGE,
+            "documentation_url": (
+                "https://docs.github.com/rest/reference/activity#mark-a-thread-as-done"
+            ),
+            "status": "403",
+        },
+        message=_CLASSIC_PAT_MESSAGE,
+    )
+
+
+def _category_counts(
+    *,
+    old: int = 0,
+    releases: int = 0,
+    bot: int = 0,
+    release_please: int = 0,
+    owned_closed: int = 0,
+    self_authored: int = 0,
+    user_merged: int = 0,
+    user_closed: int = 0,
+    user_approved: int = 0,
+) -> dict[str, int]:
+    return {
+        "marked old notifications (>2mo) as done": old,
+        "marked releases as done": releases,
+        "marked bot-authored PRs as done": bot,
+        "marked release-please PRs as done": release_please,
+        "marked owned closed PRs as done": owned_closed,
+        "marked self-authored PR creation notifications as done": self_authored,
+        "marked user-merged PRs as done": user_merged,
+        "marked user-closed PRs as done": user_closed,
+        "marked user-approved and merged PRs as done": user_approved,
+    }
+
+
+def _info_counts(mock_log_info: MagicMock) -> dict[str, int]:
+    return {
+        call.args[0]: call.kwargs["count"]
+        for call in mock_log_info.call_args_list
+        if call.args and "count" in call.kwargs
+    }
+
+
+def _mark_done_cleanup_notifications() -> tuple[
+    Notification, Notification, Notification
+]:
+    now = datetime.now(UTC)
+    old = now - timedelta(days=61)
+
+    forbidden = _make_notification(
+        reason="subscribed",
+        subject_type="Issue",
+        updated_at=old,
+    )
+    forbidden.id = "25332654385"
+    forbidden.url = "https://api.github.com/notifications/threads/25332654385"
+    forbidden.repository = _FakeRepo(
+        full_name="railwayapp/railpack",
+        owner_login="railwayapp",
+    )
+
+    kept = _make_notification(
+        reason="subscribed",
+        subject_type="Issue",
+        updated_at=old,
+    )
+    kept.id = "100"
+    kept.url = "https://api.github.com/notifications/threads/100"
+    kept.repository = _FakeRepo(
+        full_name="myuser/myproject",
+        owner_login="myuser",
+    )
+
+    bot = _make_notification(
+        reason="subscribed",
+        subject_type="PullRequest",
+        pr_user_login="renovate[bot]",
+        updated_at=now,
+        state="open",
+        merged=False,
+    )
+    bot.id = "200"
+    bot.url = "https://api.github.com/notifications/threads/200"
+    bot.repository = _FakeRepo(
+        full_name="myuser/myproject",
+        owner_login="myuser",
+    )
+    bot_pr = bot.get_pull_request.return_value
+    bot_pr.user.type = "Bot"
+    bot_pr.body = "chore: dependencies"
+    bot_pr.head.ref = "renovate/foo"
+    return forbidden, kept, bot
+
+
+def _run_clean_notifications(
+    notifications: list[Notification],
+    *,
+    dry_run: bool,
+    mark_side_effect: Callable[[Notification], object] | BaseException | None = None,
+) -> tuple[MagicMock, MagicMock, MagicMock]:
+    mock_user = MagicMock()
+    mock_user.login = "myuser"
+    mock_user.get_notifications.return_value = notifications
+
+    with (
+        patch("github_overlord.notifications.Github") as mock_github_class,
+        patch("github_overlord.notifications.log.error") as mock_log_error,
+        patch("github_overlord.notifications.log.info") as mock_log_info,
+        patch.object(Notification, "mark_as_done") as mock_mark_done,
+    ):
+        if mark_side_effect is not None:
+            mock_mark_done.side_effect = mark_side_effect
+        mock_github = MagicMock()
+        mock_github.get_user.return_value = mock_user
+        mock_github_class.return_value = mock_github
+
+        clean_notifications(token="dummy-token", dry_run=dry_run)
+
+    return mock_log_error, mock_log_info, mock_mark_done
+
+
+def test_mark_notification_done_returns_notification_when_mark_succeeds() -> None:
+    notification = _make_notification()
+    with patch.object(
+        Notification, "mark_as_done", return_value=None
+    ) as mock_mark_done:
+        assert _mark_notification_done(notification) is notification
+    mock_mark_done.assert_called_once_with(notification)
+
+
+def test_mark_notification_done_skips_github_exception() -> None:
+    notification = _make_notification()
+    notification.id = "25332654385"
+    notification.url = "https://api.github.com/notifications/threads/25332654385"
+    notification.repository = _FakeRepo(
+        full_name="railwayapp/railpack",
+        owner_login="railwayapp",
+    )
+
+    for status in (403, 500):
+        error = GithubException(status, {"message": "nope"})
+        with (
+            patch.object(Notification, "mark_as_done", side_effect=error),
+            patch("github_overlord.notifications.log.error") as mock_log_error,
+        ):
+            assert _mark_notification_done(notification) is None
+
+        assert mock_log_error.call_args.args[0] == "failed to mark notification as done"
+        assert mock_log_error.call_args.kwargs["status"] == status
+        assert mock_log_error.call_args.kwargs["error"] == str(error)
+        assert mock_log_error.call_args.kwargs["repo"] == "railwayapp/railpack"
+        assert mock_log_error.call_args.kwargs["id"] == "25332654385"
+        assert (
+            mock_log_error.call_args.kwargs["url"]
+            == "https://api.github.com/notifications/threads/25332654385"
+        )
+
+
+def test_clean_notifications_continues_after_mark_done_forbidden() -> None:
+    forbidden, kept, bot = _mark_done_cleanup_notifications()
+    forbidden_error = _classic_pat_forbidden()
+
+    def mark(notification: Notification) -> None:
+        if notification is forbidden:
+            raise forbidden_error
+
+    mock_log_error, mock_log_info, mock_mark_done = _run_clean_notifications(
+        [forbidden, kept, bot],
+        dry_run=False,
+        mark_side_effect=mark,
+    )
+
+    assert [call.args[0] for call in mock_mark_done.call_args_list] == [
+        forbidden,
+        kept,
+        bot,
+    ]
+    mock_log_error.assert_called_once()
+    assert mock_log_error.call_args.args[0] == "failed to mark notification as done"
+    fields = mock_log_error.call_args.kwargs
+    assert fields["status"] == 403
+    assert fields["error"] == str(forbidden_error)
+    assert "railwayapp" in fields["error"]
+    assert "mark-a-thread-as-done" in fields["error"]
+    assert fields["repo"] == "railwayapp/railpack"
+    assert fields["id"] == "25332654385"
+    assert fields["url"] == "https://api.github.com/notifications/threads/25332654385"
+    assert _info_counts(mock_log_info) == _category_counts(old=1, bot=1)
+
+
+def test_clean_notifications_dry_run_does_not_mark_notifications_done() -> None:
+    forbidden, kept, bot = _mark_done_cleanup_notifications()
+    mock_log_error, mock_log_info, mock_mark_done = _run_clean_notifications(
+        [forbidden, kept, bot],
+        dry_run=True,
+        mark_side_effect=AssertionError("dry-run marked a notification done"),
+    )
+
+    mock_mark_done.assert_not_called()
+    mock_log_error.assert_not_called()
+    assert mock_log_info.call_args_list[0].args[0] == (
+        "running notifications cleanup in dry-run mode"
+    )
+    assert _info_counts(mock_log_info) == _category_counts(old=2, bot=1)
