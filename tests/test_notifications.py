@@ -3,7 +3,6 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from github.GithubException import GithubException
-from github.GithubObject import NotSet, _ValuedAttribute
 from github.Notification import Notification
 
 from github_overlord.notifications import (
@@ -896,57 +895,6 @@ def test_mark_notification_done_skips_github_exception() -> None:
             mock_log_error.call_args.kwargs["url"]
             == "https://api.github.com/notifications/threads/25332654385"
         )
-
-
-def test_mark_notification_done_logs_cached_identifiers_without_fetching() -> None:
-    class _TrackedNotification:
-        def __init__(self, notification_id: object, url: object) -> None:
-            self._id = notification_id
-            self._url = url
-            self._subject = NotSet
-            self.repository = _FakeRepo(
-                full_name="railwayapp/railpack",
-                owner_login="railwayapp",
-            )
-            self.fetched: list[str] = []
-
-        @property
-        def id(self) -> str:
-            self.fetched.append("id")
-            raise AssertionError("id was fetched")
-
-        @property
-        def url(self) -> str:
-            self.fetched.append("url")
-            raise AssertionError("url was fetched")
-
-    loaded = _TrackedNotification(
-        _ValuedAttribute("25332654385"),
-        _ValuedAttribute("https://api.github.com/notifications/threads/25332654385"),
-    )
-    unset = _TrackedNotification(NotSet, NotSet)
-    error = _classic_pat_forbidden()
-
-    with (
-        patch.object(Notification, "mark_as_done", side_effect=error),
-        patch("github_overlord.notifications.log.error") as mock_log_error,
-    ):
-        assert _mark_notification_done(loaded) is None
-        assert _mark_notification_done(unset) is None
-
-    assert loaded.fetched == []
-    assert unset.fetched == []
-    loaded_fields = mock_log_error.call_args_list[0].kwargs
-    unset_fields = mock_log_error.call_args_list[1].kwargs
-    assert loaded_fields["id"] == "25332654385"
-    assert (
-        loaded_fields["url"]
-        == "https://api.github.com/notifications/threads/25332654385"
-    )
-    assert loaded_fields["status"] == 403
-    assert loaded_fields["repo"] == "railwayapp/railpack"
-    assert "id" not in unset_fields
-    assert "url" not in unset_fields
 
 
 def test_clean_notifications_continues_after_mark_done_forbidden() -> None:

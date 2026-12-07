@@ -146,76 +146,23 @@ def is_notification_older_than(
     return updated_at < cutoff
 
 
-def _instance_dict(obj: object) -> dict[str, object] | None:
-    try:
-        instance_dict = vars(obj)
-    except TypeError:
-        return None
-    if isinstance(instance_dict, dict):
-        return instance_dict
-    return None
-
-
-def _loaded_identifier(obj: object, name: str) -> str | int | None:
-    """Read an identifier already stored on obj, without calling GitHub.
-
-    PyGithub exposes id and url as properties that fetch the resource when the
-    underlying slot is unset. Mark-done logging runs after a failed request, so
-    it uses only values already sitting on the instance.
-    """
-    instance_dict = _instance_dict(obj)
-    if instance_dict is None:
-        return None
-
-    slot_name = f"_{name}"
-    if slot_name in instance_dict:
-        stored = instance_dict[slot_name]
-        slot_type = type(stored).__name__
-        if slot_type == "_ValuedAttribute":
-            # _value is the cached payload. The public property may call the API.
-            try:
-                cached = vars(stored)
-            except TypeError:
-                return None
-            value = cached.get("_value")
-            if isinstance(value, str | int) and not isinstance(value, bool):
-                return value
-            return None
-        if slot_type in {"_NotSetType", "_BadAttribute"}:
-            return None
-
-    direct = instance_dict.get(name)
-    if isinstance(direct, str | int) and not isinstance(direct, bool):
-        return direct
-    return None
-
-
-def _notification_identifiers(notification: Notification) -> dict[str, str | int]:
-    identifiers: dict[str, str | int] = {}
-    notification_id = _loaded_identifier(notification, "id")
-    notification_url = _loaded_identifier(notification, "url")
-    if notification_id is not None:
-        identifiers["id"] = notification_id
-    if isinstance(notification_url, str):
-        identifiers["url"] = notification_url
-    return identifiers
-
-
 def _mark_notification_done(notification: Notification) -> Notification | None:
-    """Mark one notification done.
+    """Mark one notification done, skipping GitHub API errors.
 
-    GitHub API errors are logged and skipped. The notification is returned when
-    it was marked so category counts ignore failed calls.
+    Returns the notification when it was marked so category counts ignore failures.
     """
     try:
         Notification.mark_as_done(notification)
     except GithubException as error:
+        # get_notifications() already filled id and url, and mark_as_done reads
+        # url before the failing request, so these attributes do not fetch.
         log.error(
             "failed to mark notification as done",
             status=error.status,
             error=str(error),
             repo=_extract_repo_name(notification),
-            **_notification_identifiers(notification),
+            id=notification.id,
+            url=notification.url,
         )
         return None
     return notification
