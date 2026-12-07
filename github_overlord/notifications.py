@@ -5,12 +5,12 @@ from datetime import UTC, datetime, timedelta
 
 import click
 import funcy_pipe as fp
-from github import Github
+from github import Github, GithubException
 from github.Notification import Notification
 
 import github_overlord.patch  # noqa: F401
 
-from .utils import log, skip_github_error
+from .utils import _extract_repo_name, log, skip_github_error
 
 
 def is_pull_request(notification: Notification) -> bool:
@@ -146,6 +146,81 @@ def is_notification_older_than(
     return updated_at < cutoff
 
 
+def _instance_dict(obj: object) -> dict[str, object] | None:
+    try:
+        instance_dict = vars(obj)
+    except TypeError:
+        return None
+    if isinstance(instance_dict, dict):
+        return instance_dict
+    return None
+
+
+def _loaded_identifier(obj: object, name: str) -> str | int | None:
+    """Read an identifier already stored on obj, without calling GitHub.
+
+    PyGithub exposes id and url as properties that fetch the resource when the
+    underlying slot is unset. Mark-done logging runs after a failed request, so
+    it uses only values already sitting on the instance.
+    """
+    instance_dict = _instance_dict(obj)
+    if instance_dict is None:
+        return None
+
+    slot_name = f"_{name}"
+    if slot_name in instance_dict:
+        stored = instance_dict[slot_name]
+        slot_type = type(stored).__name__
+        if slot_type == "_ValuedAttribute":
+            # _value is the cached payload. The public property may call the API.
+            try:
+                cached = vars(stored)
+            except TypeError:
+                return None
+            value = cached.get("_value")
+            if isinstance(value, str | int) and not isinstance(value, bool):
+                return value
+            return None
+        if slot_type in {"_NotSetType", "_BadAttribute"}:
+            return None
+
+    direct = instance_dict.get(name)
+    if isinstance(direct, str | int) and not isinstance(direct, bool):
+        return direct
+    return None
+
+
+def _notification_identifiers(notification: Notification) -> dict[str, str | int]:
+    identifiers: dict[str, str | int] = {}
+    notification_id = _loaded_identifier(notification, "id")
+    notification_url = _loaded_identifier(notification, "url")
+    if notification_id is not None:
+        identifiers["id"] = notification_id
+    if isinstance(notification_url, str):
+        identifiers["url"] = notification_url
+    return identifiers
+
+
+def _mark_notification_done(notification: Notification) -> Notification | None:
+    """Mark one notification done.
+
+    GitHub API errors are logged and skipped. The notification is returned when
+    it was marked so category counts ignore failed calls.
+    """
+    try:
+        Notification.mark_as_done(notification)
+    except GithubException as error:
+        log.error(
+            "failed to mark notification as done",
+            status=error.status,
+            error=str(error),
+            repo=_extract_repo_name(notification),
+            **_notification_identifiers(notification),
+        )
+        return None
+    return notification
+
+
 def clean_notifications(
     token: str | None,
     dry_run: bool = False,
@@ -170,12 +245,16 @@ def clean_notifications(
     if dry_run:
         log.info("running notifications cleanup in dry-run mode")
 
-    mark_done = (lambda _n: None) if dry_run else Notification.mark_as_done
+    # Failed marks return None. lkeep drops them so the logged count is the
+    # number of threads actually marked. Dry-run returns every match.
+    mark_done = (
+        (lambda notification: notification) if dry_run else _mark_notification_done
+    )
 
     # Case: Notifications older than 2 months (60 days)
     # Stale notifications with no recent activity are cleaned up.
     old_notifications = (
-        notifications_list | fp.filter(is_older_than_two_months) | fp.lmap(mark_done)
+        notifications_list | fp.filter(is_older_than_two_months) | fp.lkeep(mark_done)
     )
 
     log.info("marked old notifications (>2mo) as done", count=len(old_notifications))
@@ -200,7 +279,7 @@ def clean_notifications(
         | fp.filter(is_release_on_controlled_repo)
         # TODO I think there is a way to convert the instance method to a standard method so it could be mapped
         #      patchy had some code for this
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info("marked releases as done", count=len(released_on_controlled_repos))
@@ -231,7 +310,7 @@ def clean_notifications(
         notifications_list
         | fp.filter(is_pull_request)
         | fp.filter(is_bot_authored_pull_request)
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info("marked bot-authored PRs as done", count=len(bot_authored_pull_requests))
@@ -240,7 +319,7 @@ def clean_notifications(
         notifications_list
         | fp.filter(is_pull_request)
         | fp.filter(is_release_please_pull_request)
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -256,7 +335,7 @@ def clean_notifications(
         | fp.where_attr(reason="author")  # type: ignore
         | fp.filter(is_pull_request)
         | fp.filter(fp.complement(is_pull_request_open))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info("marked owned closed PRs as done", count=len(owned_closed_pull_requests))
@@ -266,7 +345,7 @@ def clean_notifications(
     self_authored_inactive_prs = (
         notifications_list
         | fp.filter(lambda n: is_self_authored_pr_without_activity(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -280,7 +359,7 @@ def clean_notifications(
         notifications_list
         | fp.filter(is_pull_request)
         | fp.filter(lambda n: is_pull_request_merged_by_user(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -300,7 +379,7 @@ def clean_notifications(
         | fp.filter(is_pull_request)
         | fp.filter(is_pull_request_unmerged)
         | fp.filter(lambda n: is_pull_request_closed_by_user(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
@@ -316,7 +395,7 @@ def clean_notifications(
         | fp.filter(is_pull_request)
         | fp.filter(lambda n: not is_pull_request_merged_by_user(n, login))
         | fp.filter(lambda n: is_pull_request_approved_by_user_and_merged(n, login))
-        | fp.lmap(mark_done)
+        | fp.lkeep(mark_done)
     )
 
     log.info(
