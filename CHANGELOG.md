@@ -7,6 +7,13 @@
 
 
 
+## [0.10.4](https://github.com/iloveitaly/github-overlord/compare/v0.10.3...v0.10.4) (2026-12-07)
+
+
+### Bug Fixes
+
+* **notifications:** skip github errors when marking notifications done ([#184](https://github.com/iloveitaly/github-overlord/issues/184)) ([2afac9c](https://github.com/iloveitaly/github-overlord/commit/2afac9c9838a1e9193f52be187b504ef45fb13a7))
+
 ## [0.10.3](https://github.com/iloveitaly/github-overlord/compare/v0.10.2...v0.10.3) (2026-10-25)
 
 
